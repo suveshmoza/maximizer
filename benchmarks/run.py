@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 import zlib
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from .arms import ARMS, COMPARE_ARMS, DEFAULT_ARMS, setup_external_skills
@@ -446,6 +446,15 @@ def geo_mean_ratio(values: list[float]) -> float | None:
     return statistics.geometric_mean(vals)
 
 
+def task_cost_ratio(baseline: dict, current: dict) -> float | None:
+    for metric in ("cost_usd_mean", "cost_units_mean"):
+        reference = baseline.get(metric) or 0
+        observed = current.get(metric) or 0
+        if reference > 0 and observed > 0:
+            return observed / reference
+    return None
+
+
 def summarize_vs_baseline(rows: list[dict]) -> list[dict]:
     """Per-arm geometric mean of (arm/baseline) across tasks for cost and loc."""
     by_task = defaultdict(dict)
@@ -460,14 +469,9 @@ def summarize_vs_baseline(rows: list[dict]) -> list[dict]:
             cur = arms_map.get(arm)
             if not base or not cur:
                 continue
-            # Prefer USD when both arms have it; otherwise compare cost units.
-            if base.get("cost_usd_mean") and cur.get("cost_usd_mean"):
-                cost_ratios.append(cur["cost_usd_mean"] / base["cost_usd_mean"])
-            elif (
-                (base.get("cost_units_mean") or 0) > 0
-                and (cur.get("cost_units_mean") or 0) > 0
-            ):
-                cost_ratios.append(cur["cost_units_mean"] / base["cost_units_mean"])
+            ratio = task_cost_ratio(base, cur)
+            if ratio is not None:
+                cost_ratios.append(ratio)
             if (base.get("loc_median") or 0) > 0 and (cur.get("loc_median") or 0) > 0:
                 loc_ratios.append(cur["loc_median"] / base["loc_median"])
             if base.get("api_calls_mean") and cur.get("api_calls_mean"):
@@ -486,8 +490,33 @@ def summarize_vs_baseline(rows: list[dict]) -> list[dict]:
     return summary
 
 
-def write_measure_md(run_dir: Path, rows: list[dict], meta: dict) -> Path:
+def total_cost_ratios(results: list[dict]) -> dict[str, float]:
+    by_arm = defaultdict(list)
+    for result in results:
+        by_arm[result["arm"]].append(result)
+
+    baseline = by_arm.pop("baseline", [])
+    baseline_cells = Counter((r["task"], r["model"]) for r in baseline)
+    ratios = {}
+    for arm, cells in by_arm.items():
+        if Counter((r["task"], r["model"]) for r in cells) != baseline_cells:
+            continue
+        for metric in ("cost_usd", "cost_units"):
+            if any(r.get(metric) is None for r in baseline + cells):
+                continue
+            baseline_total = sum(r[metric] for r in baseline)
+            if baseline_total > 0:
+                ratios[arm] = sum(r[metric] for r in cells) / baseline_total
+                break
+    return ratios
+
+
+def write_measure_md(run_dir: Path, rows: list[dict], meta: dict, results: list[dict]) -> Path:
+    def pct(ratio):
+        return "-" if ratio is None else f"{ratio - 1:+.1%}"
+
     summary = summarize_vs_baseline(rows)
+    total_cost = total_cost_ratios(results)
     lines = [
         f"# Maximizer benchmark — {run_dir.name}",
         "",
@@ -495,25 +524,44 @@ def write_measure_md(run_dir: Path, rows: list[dict], meta: dict) -> Path:
         f"_Runtime: {meta.get('runtime', '?')} · Model: {meta.get('model') or 'CLI default'} · "
         f"runs/task: {meta.get('runs', '?')} · arms: {', '.join(meta.get('arms', []))}_",
         "",
-        "## Headline (geometric mean vs baseline)",
+        "## Summary vs baseline",
         "",
-        "| arm | cost | LOC | API calls | pass-rate Δ |",
-        "|---|---:|---:|---:|---:|",
+        "| arm | total cost | equal-task cost | LOC | API calls | pass-rate Δ |",
+        "|---|---:|---:|---:|---:|---:|",
     ]
     for s in summary:
-        def pct(x):
-            if x is None:
-                return "-"
-            return f"{(x - 1) * 100:+.1f}%"
-
         pd = f"{s['pass_delta']:+.2f}" if s["pass_delta"] is not None else "-"
         lines.append(
-            f"| {s['arm']} | {pct(s['cost_vs_baseline'])} | {pct(s['loc_vs_baseline'])} | "
+            f"| {s['arm']} | {pct(total_cost.get(s['arm']))} | {pct(s['cost_vs_baseline'])} | {pct(s['loc_vs_baseline'])} | "
             f"{pct(s['calls_vs_baseline'])} | {pd} |"
         )
     lines += [
         "",
-        "Negative cost/LOC/calls is better. Pass-rate Δ is absolute (maximizer − baseline).",
+        "Total cost adds up all sessions for each arm and requires matching tasks, models, and repeats "
+        "with complete cost data. Equal-task cost, LOC, and API calls use geometric means of "
+        "per-task ratios. Pass-rate Δ is the arm's pass rate minus baseline's.",
+    ]
+    by_task = defaultdict(dict)
+    for row in rows:
+        by_task[(row["task"], row["model"])][row["arm"]] = row
+    arms = [s["arm"] for s in summary]
+    if arms and any("baseline" in group for group in by_task.values()):
+        headings = ["task", "model", *arms]
+        lines += [
+            "",
+            "## Cost by task vs baseline",
+            "",
+            "Each percentage compares the mean session cost across repeats for one task.",
+            "",
+            "| " + " | ".join(headings) + " |",
+            "|---|---|" + "---:|" * len(arms),
+        ]
+        for (task, model), group in sorted(by_task.items()):
+            baseline = group.get("baseline", {})
+            changes = [pct(task_cost_ratio(baseline, group.get(arm, {}))) for arm in arms]
+            lines.append("| " + " | ".join([task, model or "CLI default", *changes]) + " |")
+
+    lines += [
         "",
         "## Per task",
         "",
@@ -639,7 +687,7 @@ def live_run(task_ids, arms, model, runs, jobs, runtime: str = "claude") -> Path
     rows = aggregate(results)
     (run_dir / "aggregate.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
     print_table(rows)
-    md = write_measure_md(run_dir, rows, meta)
+    md = write_measure_md(run_dir, rows, meta, results)
     print(f"\nWrote {md}")
     return run_dir
 
@@ -665,7 +713,7 @@ def rescore(run_dir: Path) -> list[dict]:
     rows = aggregate(results)
     (run_dir / "aggregate.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
     print_table(rows)
-    md = write_measure_md(run_dir, rows, meta)
+    md = write_measure_md(run_dir, rows, meta, results)
     print(f"\nWrote {md}")
     return rows
 
@@ -711,7 +759,9 @@ def main(argv=None):
             run_dir = RUNS_DIR / run_dir.name
         rows = json.loads((run_dir / "aggregate.json").read_text(encoding="utf-8"))
         meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8")) if (run_dir / "meta.json").exists() else {}
-        md = write_measure_md(run_dir, rows, meta)
+        results_path = run_dir / "results.json"
+        results = json.loads(results_path.read_text(encoding="utf-8")) if results_path.exists() else []
+        md = write_measure_md(run_dir, rows, meta, results)
         print(f"Wrote {md}")
         return
 
