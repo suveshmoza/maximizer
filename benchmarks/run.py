@@ -31,7 +31,7 @@ import zlib
 from collections import defaultdict
 from pathlib import Path
 
-from .arms import ARMS, COMPARE_ARMS, DEFAULT_ARMS
+from .arms import ARMS, COMPARE_ARMS, DEFAULT_ARMS, setup_external_skills
 from .cost import WEIGHTS, WEIGHTS_BY_PROVIDER
 from .runtimes import RUNNERS, parse_agent_json
 from .tasks import QUICK, TASKS
@@ -672,6 +672,7 @@ def rescore(run_dir: Path) -> list[dict]:
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--setup", action="store_true", help="Fetch Caveman and Ponytail for comparison")
     p.add_argument("--selftest", action="store_true", help="Validate scorers offline (no API)")
     p.add_argument("--quick", action="store_true", help="Run the QUICK task subset")
     p.add_argument("--all", action="store_true", help="Run every task")
@@ -693,6 +694,13 @@ def main(argv=None):
     p.add_argument("--rescore", default="", help="Rescore an existing runs/<stamp> directory")
     p.add_argument("--measure", default="", help="Rebuild RESULTS.md from aggregate.json")
     args = p.parse_args(argv)
+
+    if args.setup:
+        try:
+            setup_external_skills()
+        except (OSError, RuntimeError) as exc:
+            raise SystemExit(str(exc)) from exc
+        return
 
     if args.selftest:
         raise SystemExit(selftest())
@@ -731,7 +739,7 @@ def main(argv=None):
         task_ids = list(QUICK)
     else:
         p.print_help()
-        print("\nPick --selftest, --quick, --all, --tasks, --rescore, or --measure.")
+        print("\nPick --setup, --selftest, --quick, --all, --tasks, --rescore, or --measure.")
         raise SystemExit(2)
 
     for t in task_ids:
