@@ -36,3 +36,31 @@ npx skills add https://github.com/suveshmoza/maximizer --skill maximizer
 ```
 
 Say **maximizer** or **save tokens** to turn it on, and **stop maximizer** (or **normal mode**) to turn it off.
+
+## Benchmark
+
+**Maximizer used 13% fewer tool events and produced 6.4% less code than the baseline.**
+
+```text
+Runtime     Codex
+Model       gpt-6.2-sol
+Shown       Baseline, Maximizer, Caveman, Ponytail
+Tasks       9 tasks, 3 repeats per variant on each task
+Sessions    27 per variant, all 108 shown passed
+API calls   1 recorded per session
+```
+
+| Variant | Tool events | Lines of code vs baseline | Estimated cost vs baseline |
+|---|---:|---:|---:|
+| Baseline | 123 | 0% | 0% |
+| **Maximizer** | **107** | −6.4% | +0.7% |
+| Caveman | 139 | −2.2% | +13.9% |
+| Ponytail | 159 | **−10.9%** | +7.7% |
+
+Among the three skills, Maximizer had the lowest estimated cost and recorded the fewest tool events, with 23% fewer than Caveman and 33% fewer than Ponytail. Ponytail produced the fewest lines of code.
+
+Tool events count completed commands and file changes across each variant’s 27 sessions. Code and cost percentages give each task equal weight using a geometric mean.
+
+**Benchmark limits.** These results come from a single run. Rankings may change with other models, runtimes, or tasks. Estimated cost uses weighted token counts. Actual charges depend on provider pricing and plan.
+
+[Run the benchmark](benchmarks/README.md).
